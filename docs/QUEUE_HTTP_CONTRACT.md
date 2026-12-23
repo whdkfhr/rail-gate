@@ -225,8 +225,8 @@ Queue-Ticket: <대기표>
 
 | 키 | 타입 | 내용 | 쓰는 곳 |
 |---|---|---|---|
-| `rg:{evt:E}:meta` | Hash | `status`(`SCHEDULED`·`OPEN`·`CLOSED`), `target`(Active 상한), `ratePerSec`(P-10), `maxBatch` | 시드·운영 (FR-1.10 전에는 시드만) |
-| `rg:{evt:E}:seq` | String | 발급한 마지막 seq (`INCR`) | 등록 |
+| `rg:{evt:E}:meta` | Hash | `status`(`SCHEDULED`·`OPEN`·`CLOSED`), `target`(Active 상한), `ratePerSec`(P-10), `maxBatch`, `epoch`·`sealedRunId`·`epochOffset`(ADR-011 §5) | 시드·운영 (FR-1.10 전에는 시드만) |
+| `rg:{evt:E}:seq` | String | 현재 epoch 의 `counter` (`INCR`). 발급 seq = `epoch × 2^40 + counter` (ADR-011 §5.1) | 등록 |
 | `rg:{evt:E}:waiting` | ZSET | member = `userId`, score = `seq` | 등록·승격·취소 |
 | `rg:{evt:E}:active` | ZSET | member = `userId`, score = 기한(ms). ADMITTED 는 `admitDeadline`, ACTIVE 는 `activeUntil` | 승격·수령·나가기 |
 | `rg:{evt:E}:admitted_seq` | String | 마지막으로 승격한 seq 의 **최댓값** (I-4 주의문) | 승격 |
@@ -254,7 +254,7 @@ Queue-Ticket: <대기표>
 
 | 스크립트 | 원자적으로 하는 일 | 지키는 불변식 |
 |---|---|---|
-| `register` | `meta.status = OPEN` 확인 → 사용자 Hash 읽기 → 상태 판정 → 살아 있으면 기존 seq 반환, 아니면 `INCR seq` + Hash 쓰기 + `ZADD waiting` | I-1, I-2, I-3 |
+| `register` | `meta.status = OPEN` 확인 → 인자 epoch 와 `meta.epoch` 비교(작으면 거절, 크면 올리고 `counter` 초기화) → 사용자 Hash 읽기 → 상태 판정 → 살아 있으면 기존 seq 반환, 아니면 `INCR seq`(`< 2^40` 확인) + Hash 쓰기 + `ZADD waiting` | I-1, I-2, I-3 |
 | `promote` | `now = TIME` → `ZREMRANGEBYSCORE active -inf now`(청소) → `current = ZCOUNT active now +inf` → 예산 충전 `credit = min(credit + (now − at) × ratePerSec ÷ 1000, ratePerSec × 1초)`, `at = now` → `n = min(target − current, floor(credit), maxBatch)` → `credit −= n` → `ZPOPMIN waiting n` → 각 사용자 Hash 를 `ADMITTED` 로, `ZADD active admitDeadline` → `if maxSeq > admitted_seq then SET` | I-4, I-5, P-10 |
 | `claim` | 사용자 Hash 읽기 → §3.4 표대로 판정 → `ADMITTED` 면 `ACTIVE` 로 전이하고 `active` 점수 갱신 → `(seq, claimedAt, activeUntil)` 반환 | I-5, I-7 의 전제 |
 | `leave` | 현재 seq = 인자 seq 확인 → `ZREM waiting`/`ZREM active` → `LEFT` | I-5 (슬롯 반납), 규칙 18 |
@@ -279,12 +279,30 @@ Queue-Ticket: <대기표>
 | 스냅샷 | 인스턴스당 1초에 1 [가정값] |
 | 승격 | 스케줄러 tick 당 1 |
 
-**순번 조회의 Redis 도달 TPS = queue-service 인스턴스 수 × 스냅샷 빈도** 다. 조회 요청 수와 무관하다.
-측정 지표는 `Redis 왕복 수 ÷ 조회 요청 수` 이며 목표는 0 에 수렴하는 것이다 (규칙: 절대 TPS 대신 비율 지표).
+스냅샷 Lua 는 회차별 키를 읽으므로 스냅샷은 **회차마다** 따로 갱신한다.
+
+**순번 조회의 Redis 도달 TPS = Σ(인스턴스) 그 인스턴스가 갱신하는 회차 수 × 스냅샷 빈도** 다. 조회 요청 수와는 무관하지만
+**인스턴스 수와 회차 수에는 비례한다.** 모든 인스턴스가 E 개 회차를 갱신하면 `인스턴스 수 × E × 빈도` 이고, 5대·2회차·1Hz 면 이미 10 TPS 다.
+
+- **갱신 대상은 그 인스턴스가 최근 60초 안에 조회(E2·E3)를 받은 회차뿐이다** [확정]. 조회가 없는 회차는 갱신하지 않는다.
+- **전체 갱신 예산** — 스냅샷 Redis 도달을 `B = 10 TPS 미만`(REQUIREMENTS §4 목표)으로 묶는다. 인스턴스는 활성 회차 수 `E_i` 와 인스턴스 수 `I`
+  (설정값)로 회차당 빈도를 `f = min(1Hz, B ÷ (I × E_i))` 로 낮춘다 [가정값]. 빈도가 낮아지면 위치 갱신과 `TURN_REACHED` 인지가 늦어지므로
+  §6.1 의 `snapshotPeriod` 에 `1 ÷ f` 를 쓰고 `maxPoll` 을 함께 줄인다 (설정 검증이 같은 식으로 확인한다).
+- `1 ÷ f` 가 미수령 기한을 지킬 수 없을 만큼 커지면(예: 5초 초과 [가정값]) 인스턴스별 갱신을 버리고, 스케줄러 리더가 회차당 1회 만든 스냅샷을
+  Pub/Sub 로 뿌리는 방식으로 바꾼다 — 이때 Redis 도달은 `회차 수 × 빈도` 로 인스턴스 수와 무관해진다. **후속 검토**이며 이 계약은 구현하지 않는다.
+- REQUIREMENTS §4 의 트래픽 모델은 **판매 회차 하나**다. "10 TPS 미만" 은 회차 하나·인스턴스 9대 이하에서 1Hz 그대로 성립하고, 그 밖에서는 위 예산으로
+  빈도를 낮춰 성립시킨다.
+- 측정 범위: `railgate.queue.redis.calls{script="snapshot"}` 의 초당 합(모든 인스턴스·모든 회차)이 "순번 조회의 Redis 도달 TPS" 다.
+  보조 지표는 `Redis 왕복 수 ÷ 조회 요청 수` 이며 0 에 수렴해야 한다 (규칙: 절대 TPS 대신 비율 지표).
 
 ### 5.2 위치 계산 (인스턴스 로컬)
 
 스냅샷 `S = { admittedSeq, lastSeq, waitingCount, head[≤1000], activeCount, rate, version, fetchedAt }` 로 계산한다.
+
+**epoch 보정** — seq 는 epoch 가 바뀌면 2^40 단위로 건너뛴다 (ADR-011 §5.1). 아래 식의 뺄셈은 seq 를 그대로 쓰지 않고
+밀도 계산용 연속 번호 `idx(seq) = epochOffset(epoch(seq)) + counter(seq)` 로 바꿔서 한다. `epochOffset` 은 봉인 때 직전 epoch 의
+마지막 counter 를 누적해 `meta` 에 기록한 값이다. 비교(`≤`)는 seq 그대로 해도 같다. 복구 직후에는 잃은 발급 때문에 `idx` 가 겹칠 수 있으나
+ESTIMATED 추정치에만 영향이 있다.
 
 - `seq ≤ admittedSeq` → `TURN_REACHED`, `ahead = 0`.
 - `seq ≤ head 의 마지막 score` → `head` 에서 이분 탐색한 위치 = **`EXACT`** 인 `ahead`.
@@ -389,7 +407,7 @@ queue-service 의 경로에 둘 수 없다 (절대 규칙 3). 이 예외는 [ADR
 
 | 경로 | Redis 장애 중 | 근거 |
 |---|---|---|
-| E1 등록 | 503 `QUEUE_UNAVAILABLE` + `Retry-After: U(5, 15)` | 순번을 Redis 밖에서 발급하면 I-1·I-3 을 지킬 수 없다 |
+| E1 등록 | 503 `QUEUE_UNAVAILABLE` + `Retry-After: U(5, 15)`. **Redis 재시작·페일오버 뒤에는 epoch 를 올려 배포할 때까지 계속 503** (ADR-011 §5.3) | 순번을 Redis 밖에서 발급하면 I-1·I-3 을 지킬 수 없다. 유실된 발급 수를 확인할 수 없으면 재사용을 막을 수 없다 |
 | E4 수령 | 503 `QUEUE_UNAVAILABLE` + `Retry-After` — **Lua 성공 없이는 토큰을 절대 만들지 않는다** | I-5·I-7. fail-open 이면 전원 입장 → MySQL 붕괴 |
 | E5 취소 | 503 `QUEUE_UNAVAILABLE` + `Retry-After` | 상태를 바꿀 수 없다 |
 | E2·E3 조회 | 스냅샷 나이 ≤ 10초 [가정값] 이면 200 + `stale: true`, 그보다 오래되면 503 `QUEUE_UNAVAILABLE`. **이미 열린 SSE 는 `event: unavailable` 후 종료** (§6.2) | 오래된 위치를 보여 주는 것은 해롭지 않다. 너무 오래되면 거짓이다 |
@@ -564,8 +582,11 @@ E4 가 401 `AUTHENTICATION_REQUIRED` 를 받아도 엔트리 상태는 바뀌지
 
 | # | 시나리오 | 기대 |
 |---|---|---|
-| Q-6 | 서로 다른 사용자 10,000명 동시 등록 | seq 집합 크기 = 10,000, 최댓값 = 10,000 |
-| Q-7 | Redis 재시작 후 seq 보정(ADR-011 §5) 적용, 이어서 등록 | 새 seq > 재시작 전 발급된 모든 대기표의 seq |
+| Q-6 | (epoch 0) 서로 다른 사용자 10,000명 동시 등록 | seq 집합 크기 = 10,000, 최댓값 = 10,000 |
+| Q-7 | 50,100개 발급 후 counter 가 100 인 시점의 데이터로 Redis 복원 (**어떤 가정 보정폭보다 큰 유실**) | epoch 를 올리기 전: E1 전부 503, 새 seq 0개. 올린 뒤: 새 seq 의 최솟값 > 복원 전 발급된 50,100개 대기표의 모든 seq |
+| Q-7b | Redis 재시작만 하고 데이터는 온전 (`run_id` 만 바뀜) | 등록 503 유지 — 온전함을 확인할 수 없으므로 epoch 를 올릴 때까지 열지 않는다 |
+| Q-7c | 새 epoch 배포 중 옛 epoch 설정으로 뜬 인스턴스가 E1 | Lua 거절 (옛 epoch 로 발급 0) |
+| Q-7d | 테스트용으로 counter 상한을 작게 설정하고 상한까지 발급 | 상한 다음 등록 거절, epoch 범위를 넘는 seq 0개 |
 
 ### I-4 — `admitted_seq` 감소 없음
 
@@ -615,6 +636,8 @@ E4 가 401 `AUTHENTICATION_REQUIRED` 를 받아도 엔트리 상태는 바뀌지
 | # | 시나리오 | 기대 |
 |---|---|---|
 | Q-25 | E2 10,000회 | Redis 명령 증가분 = 그 기간의 스냅샷 횟수뿐 (조회당 0) |
+| Q-25b | 인스턴스 5대가 회차 2개를 모두 조회받는 상태 30초 | `snapshot` 호출 합 < 10 TPS (회차당 빈도가 예산으로 낮아짐), `maxPoll` 이 낮아진 빈도에 맞춰 줄어 Q-34 가 여전히 성립 |
+| Q-25c | 한 인스턴스가 60초 동안 조회를 받지 않은 회차 | 그 회차 스냅샷 갱신 0 |
 | Q-26 | 예상 대기 시간을 바꿔 가며 `pollAfterMs` 표본 1,000개 | 전부 [1.6초, 45초], TURN_REACHED 는 0, 상한에 걸리지 않는 구간의 평균이 base 의 ±5% 이내 |
 | Q-34 | 서버 지정 간격을 정확히 지키는 클라이언트가 `ahead` 큰 상태에서 앞사람 대량 취소로 즉시 승격 | 다음 조회에서 `TURN_REACHED`, 승격 후 60초 안에 수령 성공 |
 | Q-35 | `maxPoll + snapshotPeriod + margin > admitWindow` 설정으로 기동 | 기동 실패 |
