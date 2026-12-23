@@ -51,7 +51,13 @@ OOP/DDD/TDD/Clean Code 기준은 `docs/DEVELOPMENT_GUIDE.md` 를 따른다.
    `reservation-infra` 통합 테스트는 Testcontainers 라 **Docker 가 떠 있어야 한다** (`docker info` 로 먼저 확인).
 3. 동시성 방어를 새로 넣었다면 순진한 구현으로 **먼저 실패한 기록**이 있는지 확인한다 (테스트 규칙 27).
 4. 멱등 재생 대상 응답(규칙 24 예외)을 건드렸다면 재생 본문 바이트가 그대로인지 테스트로 확인한다.
-5. PR 을 만들기 전에 `/code-review` 로 한 번 점검한다.
+5. PR 을 만들기 전에 **구현한 모델과 다른 쪽 모델로** 리뷰한다. 기준은 `REVIEW.md` 다.
+   - Codex 로 구현(`codex/...` 브랜치) → Claude `/code-review`.
+   - Claude 로 구현 → Codex `/codex:review`.
+   - 리뷰 모델은 구현 모델과 **같거나 더 높은** 등급을 쓴다. 같은 모델은 같은 맹점을 공유한다.
+   - PR 본문(`.github/pull_request_template.md`)에 `REVIEW.md` 기준 위험 등급, 실행한 명령과 결과, 구현·리뷰 모델을 적는다.
+     🔴 HIGH 는 AI 리뷰와 CI 를 통과해도 사람이 의도·설계를 본 뒤 머지한다.
+   - 리뷰나 CI 에서 새로 드러난 실수 패턴은 `REVIEW.md` 의 "있었던 일" 에 커밋 해시와 함께 추가한다.
 
 ---
 
