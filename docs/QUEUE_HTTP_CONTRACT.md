@@ -230,6 +230,7 @@ Queue-Ticket: <대기표>
 | `rg:{evt:E}:admitted_seq` | String | 마지막으로 승격한 seq 의 **최댓값** (I-4 주의문) | 승격 |
 | `rg:{evt:E}:u:{userId}` | Hash | `seq`, `state`, `admitDeadline`, `claimedAt`, `activeUntil` | 모든 Lua |
 | `rg:{evt:E}:stats` | Hash | 최근 승격 기록으로 계산한 관측 입장 속도(EWMA), 미수령 만료 누계 | 승격 |
+| `rg:{evt:E}:promote_budget` | Hash | `credit`(남은 승격 예산, 실수), `at`(마지막 충전 시각 ms, Redis `TIME`) — **스케줄러가 몇 대든 공유하는** 입장 속도 예산 | 승격 |
 
 **TTL**
 
@@ -252,13 +253,16 @@ Queue-Ticket: <대기표>
 | 스크립트 | 원자적으로 하는 일 | 지키는 불변식 |
 |---|---|---|
 | `register` | `meta.status = OPEN` 확인 → 사용자 Hash 읽기 → 상태 판정 → 살아 있으면 기존 seq 반환, 아니면 `INCR seq` + Hash 쓰기 + `ZADD waiting` | I-1, I-2, I-3 |
-| `promote` | `now = TIME` → `ZREMRANGEBYSCORE active -inf now`(청소) → `current = ZCOUNT active now +inf` → `n = min(target − current, ratePerSec × tick, maxBatch)` → `ZPOPMIN waiting n` → 각 사용자 Hash 를 `ADMITTED` 로, `ZADD active admitDeadline` → `if maxSeq > admitted_seq then SET` | I-4, I-5 |
+| `promote` | `now = TIME` → `ZREMRANGEBYSCORE active -inf now`(청소) → `current = ZCOUNT active now +inf` → 예산 충전 `credit = min(credit + (now − at) × ratePerSec ÷ 1000, ratePerSec × 1초)`, `at = now` → `n = min(target − current, floor(credit), maxBatch)` → `credit −= n` → `ZPOPMIN waiting n` → 각 사용자 Hash 를 `ADMITTED` 로, `ZADD active admitDeadline` → `if maxSeq > admitted_seq then SET` | I-4, I-5, P-10 |
 | `claim` | 사용자 Hash 읽기 → §3.4 표대로 판정 → `ADMITTED` 면 `ACTIVE` 로 전이하고 `active` 점수 갱신 → `(seq, claimedAt, activeUntil)` 반환 | I-5, I-7 의 전제 |
 | `leave` | 현재 seq = 인자 seq 확인 → `ZREM waiting`/`ZREM active` → `LEFT` | I-5 (슬롯 반납), 규칙 18 |
 | `snapshot` (읽기 전용) | `GET admitted_seq`, `GET seq`, `ZCARD waiting`, `ZRANGE waiting 0 999 WITHSCORES`, `ZCOUNT active now +inf`, `HGET stats rate` | — (§5.2) |
 
 - **`promote` 의 n 은 Lua 안에서 계산한다.** 스케줄러 리더 락(ARCHITECTURE §2)은 Redis 왕복을 줄이는 최적화일 뿐이며,
   락 없이 스케줄러 여러 대가 돌아도 상한을 넘지 않아야 한다 (T-7).
+- **입장 속도(P-10)도 Lua 안의 공유 예산으로 지킨다.** 스케줄러마다 `ratePerSec × tick` 씩 꺼내면 3대가 같은 초에 돌 때 설정의 3배가
+  들어온다 (Active 상한은 지켜져도 속도는 깨진다). 예산은 Redis `TIME` 경과에 비례해서만 차고, 최대 1초치(버스트 상한 [가정값])까지만 쌓인다.
+  그래서 임의 구간 `[t, t+Δ]` 의 총 승격 수 ≤ `ratePerSec × (Δ + 1초)` 가 스케줄러 수와 무관하게 성립한다.
 - `ZPOPMIN` 은 score(=seq) 순서로 꺼내므로 승격은 FIFO 다. 그래서 `seq ≤ admitted_seq` 는 "승격됐거나, 그 전에 취소·만료됐다" 를 뜻한다 (§3.2 `TURN_REACHED`).
 - 스크립트 안의 `TIME` 은 Redis 7 의 기본 효과 복제(effects replication)에서 허용된다. 복제본·AOF 에는 결과 쓰기가 남는다.
 
@@ -282,8 +286,11 @@ Queue-Ticket: <대기표>
 
 - `seq ≤ admittedSeq` → `TURN_REACHED`, `ahead = 0`.
 - `seq ≤ head 의 마지막 score` → `head` 에서 이분 탐색한 위치 = **`EXACT`** 인 `ahead`.
-- 그 밖 → `ahead = (seq − admittedSeq − 1) × waitingCount ÷ (lastSeq − admittedSeq)` = **`ESTIMATED`**.
-  취소로 생긴 구멍을 "남은 구간의 평균 밀도"로 보정한다. 앞쪽 1,000명 밖에서는 구멍 분포를 모르므로 정확한 값을 주지 않는다 (FR-1.4).
+- `seq > lastSeq` (스냅샷보다 늦게 등록 — 등록 직후와 **빈 대기열의 첫 등록**이 여기에 해당) → `ahead = waitingCount + (seq − lastSeq − 1)` = **`ESTIMATED`**.
+  스냅샷의 대기자는 모두 앞이고, 스냅샷 뒤 `seq` 전까지 등록한 사람은 전부 살아 있다고 본다. 나눗셈이 없어 빈 스냅샷(`lastSeq = admittedSeq = 0`)에서도 정의된다.
+- 그 밖(`admittedSeq < seq ≤ lastSeq`) → `ahead = (seq − admittedSeq − 1) × waitingCount ÷ (lastSeq − admittedSeq)` = **`ESTIMATED`**.
+  이 구간에서는 분모 ≥ `seq − admittedSeq` ≥ 1 이다. 취소로 생긴 구멍을 "남은 구간의 평균 밀도"로 보정한다. 앞쪽 1,000명 밖에서는 구멍 분포를 모르므로 정확한 값을 주지 않는다 (FR-1.4).
+- 분기 순서는 위에서 아래다. E1 응답의 `position` 도 같은 규칙으로 계산한다.
 - `estimatedWaitSeconds = ahead ÷ rate` (rate = 최근 60초 승격 인원의 EWMA, 0 이면 `meta.ratePerSec`).
 - 떠났지만 취소하지 않은 사람(유령)은 `waitingCount` 에 남아 `ahead` 를 부풀린다. 실제 값도 같은 사람을 세므로 EXACT 구간에서도 같다.
   유령 비율은 "승격 → 미수령 만료" 누계로 관측한다 (§10 메트릭).
@@ -295,28 +302,35 @@ Queue-Ticket: <대기표>
 ### 6.1 폴링 — 서버가 다음 조회 시점을 정한다
 
 ```
-base        = clamp(estimatedWaitSeconds × 0.05 초, 2초, 60초)      [가정값]
-pollAfterMs = base × U(0.8, 1.2)                                     [가정값 ±20%]
-TURN_REACHED → 0,   stale → max(pollAfterMs, 5초)
+base        = clamp(estimatedWaitSeconds × 0.05 초, 2초, 40초)              [가정값]
+pollAfterMs = min(base × U(0.8, 1.2), maxPoll)                               [가정값 ±20%]
+maxPoll     = admitWindow − snapshotPeriod − margin = 60 − 1 − 14 = 45초     [가정값]
+TURN_REACHED → 0,   stale → min(max(pollAfterMs, 5초), maxPoll)
 ```
+
+- **최대 조회 간격은 미수령 기한(ADMITTED 60초)에 묶인다.** 앞사람들의 대량 취소로 예상보다 일찍 승격돼도, 서버가 지정한 간격을 지킨
+  사용자는 `maxPoll + 스냅샷 주기 + 요청 지연(margin)` 안에 `TURN_REACHED` 를 본다. 이 합이 `admitWindow` 를 넘지 않는 것을
+  **설정 검증으로 강제한다** (기동 시 위반이면 실패). `admitWindow` 를 줄이면 `maxPoll` 도 같이 줄어든다.
 
 - 다음 조회 간격은 **200 본문의 `pollAfterMs`** 로 준다. `Retry-After` 는 429·503 에만 쓴다 — 200 의 `Retry-After` 는 HTTP 의미가 아니어서
   프록시·클라이언트 라이브러리가 해석을 보장하지 않는다.
 - jitter 는 **서버가 적용해서** 준다. 클라이언트마다 난수 구현이 달라도 분포가 같다.
 - 클라이언트가 `pollAfterMs` 보다 일찍 와도 거절하지 않는다. E2 는 Redis 를 쓰지 않으므로 이른 조회의 비용은 앱 CPU 뿐이다 (§8).
-- 규모 감각 [가정값]: 100만 명 중 대부분은 60초 간격이라 E2 는 약 1.7만 TPS, 입장 2분 이내(약 6,600명)는 2초 간격이라 약 3,300 TPS.
+- 규모 감각 [가정값]: 100만 명 중 대부분은 평균 40초 간격이라 E2 는 약 2.5만 TPS, 입장 2분 이내(약 6,600명)는 2초 간격이라 약 3,300 TPS.
   전부 Redis 0회다.
 
 ### 6.2 SSE — 전송 빈도와 재접속
 
 | 상황 | 동작 |
 |---|---|
-| 정상 전송 | 스냅샷이 바뀔 때 계산하되, 연결마다 **직전 전송 후 `pollAfterMs` 가 지났을 때만** 보낸다. 먼 사용자는 1분에 한 번, 가까운 사용자는 2초마다 |
+| 정상 전송 | 스냅샷이 바뀔 때 계산하되, 연결마다 **직전 전송 후 `pollAfterMs` 가 지났을 때만** 보낸다. 먼 사용자는 약 40초에 한 번, 가까운 사용자는 2초마다. **`TURN_REACHED` 로 바뀌면 간격과 무관하게 즉시 보낸다** |
 | 연결 시 `retry:` | `3초 + U(0, min(30초, base))` [가정값] — 연결마다 다르다 |
 | 계획된 종료(배포·축소) | 연결마다 `retry: U(0, 30초)` 를 담은 `event: reconnect` 를 보내고 닫는다. 끊긴 연결이 한 시점에 몰리지 않는다 |
 | 예기치 않은 단절(인스턴스 죽음) | 서버가 `retry:` 를 새로 보낼 수 없으므로 **클라이언트가** 첫 재접속을 `U(0, 30초)` 뒤에 한다. 연속 실패는 지수 백오프(최대 60초)에 full jitter |
 | 재접속 실패·SSE 거절 | 마지막 `pollAfterMs` 를 따라 E2 폴링으로 폴백한다 (FR-1.5, FRONTEND §4) |
 | 인스턴스 SSE 연결 상한 도달 | 503 `QUEUE_UNAVAILABLE` + `Retry-After: U(5, 30)` → 클라이언트는 폴링으로 폴백 |
+| **연결 후 Redis 장애** (스냅샷 나이 ≤ 10초) | `stale: true` 인 `position` 이벤트를 계속 보낸다 |
+| **연결 후 Redis 장애** (스냅샷 나이 > 10초) | 이미 200 으로 스트리밍 중이라 상태 코드·`Retry-After` 를 바꿀 수 없다. 대신 `retry: <ms>` 와 `event: unavailable`, `data: {"code":"QUEUE_UNAVAILABLE","retryAfterMs":<ms>}` 를 보내고 **연결을 닫는다**. `<ms>` = `U(5, 30)초`, 연결마다 다르다. 클라이언트는 `retryAfterMs` 뒤에 재연결하고, 재연결이 503 이면 그 `Retry-After` 를 따른다 |
 
 - 재접속이 몰려도 Redis 에는 영향이 없다 (E3 은 Redis 0회). 몰림이 위협하는 것은 queue-service 의 연결 수락과 TLS 핸드셰이크다.
 
@@ -376,7 +390,7 @@ queue-service 의 경로에 둘 수 없다 (절대 규칙 3). 이 예외는 [ADR
 | E1 등록 | 503 `QUEUE_UNAVAILABLE` + `Retry-After: U(5, 15)` | 순번을 Redis 밖에서 발급하면 I-1·I-3 을 지킬 수 없다 |
 | E4 수령 | 503 `QUEUE_UNAVAILABLE` + `Retry-After` — **Lua 성공 없이는 토큰을 절대 만들지 않는다** | I-5·I-7. fail-open 이면 전원 입장 → MySQL 붕괴 |
 | E5 취소 | 503 `QUEUE_UNAVAILABLE` + `Retry-After` | 상태를 바꿀 수 없다 |
-| E2·E3 조회 | 스냅샷 나이 ≤ 10초 [가정값] 이면 200 + `stale: true`, 그보다 오래되면 503 `QUEUE_UNAVAILABLE` | 오래된 위치를 보여 주는 것은 해롭지 않다. 너무 오래되면 거짓이다 |
+| E2·E3 조회 | 스냅샷 나이 ≤ 10초 [가정값] 이면 200 + `stale: true`, 그보다 오래되면 503 `QUEUE_UNAVAILABLE`. **이미 열린 SSE 는 `event: unavailable` 후 종료** (§6.2) | 오래된 위치를 보여 주는 것은 해롭지 않다. 너무 오래되면 거짓이다 |
 | 승격 스케줄러 | 멈춘다 | 승격 = 입장 허용이다 |
 | **이미 입장한 사용자의 좌석 선점** | **영향 없음** — 입장 토큰은 서명만으로 검증된다 | I-20, NFR-4, ADR-015 §4 |
 
@@ -448,7 +462,7 @@ queue-service 의 경로에 둘 수 없다 (절대 규칙 3). 이 예외는 [ADR
 | Q2 | 서명된 대기표 + 인스턴스 로컬 스냅샷으로 위치 계산, 앞쪽 1,000명만 EXACT | [ADR-003](adr/ADR-003-queue-position-and-ticket.md) §4 |
 | Q3 | 재수령은 같은 바이트의 토큰, `exp` 불변, 멱등키 대신 자연 멱등 | 아래 §11.1 |
 | Q4 | "나가기" 로 Active 슬롯 즉시 반납, 발급된 토큰은 만료까지 유효 | 아래 §11.2 |
-| Q5 | 서버 지정 `pollAfterMs` (2~60초, ±20%), SSE 재접속 0~30초 분산 | [ADR-003](adr/ADR-003-queue-position-and-ticket.md) §5 |
+| Q5 | 서버 지정 `pollAfterMs` (2~45초, ±20%, 미수령 기한에 연동), SSE 재접속 0~30초 분산 | [ADR-003](adr/ADR-003-queue-position-and-ticket.md) §5 |
 | Q6 | 사용자별 로컬 제한 + 높은 IP 홍수 한도. 다계정·봇 탐지·CAPTCHA 는 범위 밖 | [ADR-017](adr/ADR-017-queue-rate-limit-and-macro-scope.md) |
 | Q7 | 오픈 순간에도 엄격한 선착순 | [ADR-017](adr/ADR-017-queue-rate-limit-and-macro-scope.md) §5 |
 | Q8 | Redis 장애 시 등록·수령 503, 조회는 10초 이내 스냅샷만 | [ADR-011](adr/ADR-011-redis-fail-closed.md) |
@@ -512,6 +526,7 @@ queue-service 의 경로에 둘 수 없다 (절대 규칙 3). 이 예외는 [ADR
 | # | 시나리오 | 기대 |
 |---|---|---|
 | Q-8 | 스케줄러 3대 락 없이 30초 동시 실행, 100ms 마다 샘플링 | 감소 구간 0 |
+| Q-8b | (P-10) 스케줄러 3대 락 없이 30초, 여유 슬롯 충분 | 총 승격 수 ≤ `ratePerSec × 31`. 순진한 구현(스케줄러마다 `ratePerSec × tick`)은 약 3배 — **실패 기록** |
 | Q-9 | 승격 직전에 앞쪽 사용자 다수가 E5 로 취소 | `admitted_seq` = 실제로 꺼낸 seq 의 최댓값 (인원 수가 아님) |
 
 ### I-5 — Active Set 크기 ≤ target
@@ -554,7 +569,12 @@ queue-service 의 경로에 둘 수 없다 (절대 규칙 3). 이 예외는 [ADR
 | # | 시나리오 | 기대 |
 |---|---|---|
 | Q-25 | E2 10,000회 | Redis 명령 증가분 = 그 기간의 스냅샷 횟수뿐 (조회당 0) |
-| Q-26 | 예상 대기 시간을 바꿔 가며 `pollAfterMs` 표본 1,000개 | 전부 [1.6초, 72초], TURN_REACHED 는 0, 각 구간 평균이 base 의 ±5% 이내 |
+| Q-26 | 예상 대기 시간을 바꿔 가며 `pollAfterMs` 표본 1,000개 | 전부 [1.6초, 45초], TURN_REACHED 는 0, 상한에 걸리지 않는 구간의 평균이 base 의 ±5% 이내 |
+| Q-34 | 서버 지정 간격을 정확히 지키는 클라이언트가 `ahead` 큰 상태에서 앞사람 대량 취소로 즉시 승격 | 다음 조회에서 `TURN_REACHED`, 승격 후 60초 안에 수령 성공 |
+| Q-35 | `maxPoll + snapshotPeriod + margin > admitWindow` 설정으로 기동 | 기동 실패 |
+| Q-36 | 빈 대기열의 첫 등록, 스냅샷 갱신 전 E1·E2 | 0 나눗셈 없음, `ahead = 0`, `ESTIMATED` |
+| Q-37 | 스냅샷 이후 등록한 사용자(`seq > lastSeq`) E2 | `ahead = waitingCount + (seq − lastSeq − 1)` |
+| Q-38 | SSE 연결 중 Redis 를 15초 pause | 10초까지 `stale: true` 이벤트, 이후 `event: unavailable` + `retryAfterMs` ∈ [5초, 30초] 후 연결 종료, 클라이언트는 그 뒤 재연결 |
 | Q-27 | SSE 1,000연결에 계획된 종료 | 재접속 시각이 30초에 걸쳐 퍼지고 어떤 1초 구간도 전체의 10% 를 넘지 않는다 [가정값] |
 | Q-28 | SSE 상한 도달 | 503 + `Retry-After`, 클라이언트 폴링 전환 (FRONTEND 테스트) |
 
@@ -594,6 +614,7 @@ queue-service 의 경로에 둘 수 없다 (절대 규칙 3). 이 예외는 [ADR
 - **수령 시점의 액세스 토큰 만료** — 대기 중에는 액세스 토큰이 필요 없지만 E4 는 필요하다. 차례가 왔을 때 액세스 토큰이 만료돼 있으면
   60초 안에 재로그인해야 한다. 액세스 토큰 재발급 방식(ADR-015 D-A1)이 정해질 때 함께 다룬다. 그 전까지 클라이언트는 `ahead` 가
   작아지면 미리 재로그인을 안내한다 [제안].
-- **ADMITTED 60초와 폴링 간격** — `TURN_REACHED` 를 알아채는 시간은 최대 `pollAfterMs`(2초 근처) + 스냅샷 지연(1초)이다. 60초 대비
-  충분하지만, 백그라운드 탭의 타이머 지연은 측정이 필요하다.
+- **ADMITTED 60초와 백그라운드 탭** — 서버 지정 간격은 최대 45초로 기한 안에 들어오게 묶었지만(§6.1), 브라우저가 숨겨진 탭의 타이머를
+  늦추면 클라이언트가 그 간격을 지키지 못할 수 있다. SSE 의 `TURN_REACHED` 즉시 전송은 네트워크 이벤트라 타이머 제약을 덜 받는다.
+  실제 브라우저에서 측정이 필요하다.
 - 수치는 모두 가정값이다 (P-10 55명/s, 스냅샷 1초, 앞쪽 1,000명, jitter 폭, 요청 한도). Phase 3 부하 테스트로 정한다.
