@@ -447,7 +447,7 @@ queue-service 의 경로에 둘 수 없다 (절대 규칙 3). 이 예외는 [ADR
 | `railgate.queue.redis.calls{script}` | §5.1 의 Redis 왕복 ÷ 조회 요청 비율 |
 | `railgate.queue.snapshot.age` | 스냅샷 나이, `stale` 판정 근거 |
 | `railgate.queue.active.count`, `railgate.queue.waiting.count` | I-5 관측, 대기 규모 |
-| `railgate.queue.admission.unclaimed_expired` | 승격 뒤 미수령 만료 수 = 유령 비율 (§11 Q1 의 비용) |
+| `railgate.queue.admission.unclaimed_expired` | 승격 뒤 미수령 만료 수. 승격 수로 나눈 값이 유령 비율 r — 입장 속도가 병목이면 실사용자 처리량이 `1 − r` 배가 된다 (ADR-003 §3, §11 Q1 의 비용) |
 | `railgate.queue.admission.left_with_token` | 토큰을 받은 뒤 나간 수 = 상한 초과 가능 폭 (§11 Q4 의 비용) |
 | `railgate.queue.sse.connections`, `railgate.queue.sse.reconnects` | 재접속 분산 확인 |
 | `railgate.queue.rate_limited{layer, endpoint}` | 요청 제한 오탐 감시 |
