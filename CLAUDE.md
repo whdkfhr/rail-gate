@@ -52,7 +52,13 @@ OOP/DDD/TDD/Clean Code 기준은 `docs/DEVELOPMENT_GUIDE.md` 를 따른다.
 3. 동시성 방어를 새로 넣었다면 순진한 구현으로 **먼저 실패한 기록**이 있는지 확인한다 (테스트 규칙 27).
 4. 멱등 재생 대상 응답(규칙 24 예외)을 건드렸다면 재생 본문 바이트가 그대로인지 테스트로 확인한다.
 5. PR 을 만들기 전에 **구현한 모델과 다른 쪽 모델로** 리뷰한다. 기준은 `REVIEW.md` 다.
-   - Codex 로 구현(`codex/...` 브랜치) → Claude `/code-review`.
+   - 구현 모델은 **브랜치 이름이 아니라** 커밋과 PR 본문으로 판단한다. 브랜치 이름은 작업을 이어받은 모델이 바꾸지 않으므로
+     실제 구현자와 어긋난다 (예: PR #37 은 `codex/...` 브랜치지만 Claude 가 구현했다).
+     - 확인 명령: `git log origin/main..HEAD --no-merges --format='%h %(trailers:key=Co-Authored-By,valueonly,separator=; )'`
+     - 커밋에 `Co-Authored-By: Claude ...` 가 있으면 Claude 구현이다. 트레일러가 없으면 Codex 나 사람의 커밋일 수 있으므로 PR 본문으로 정한다.
+     - PR 본문의 "리뷰 > 구현 모델" 칸이 커밋 근거를 보완한다. 커밋과 PR 본문이 어긋나거나, 커밋마다 구현 모델이 섞여 있으면
+       커밋 단위로 나눠 각각 다른 쪽 모델로 리뷰하고, 판단 근거를 PR 본문에 적는다. 그래도 정할 수 없으면 사람에게 묻는다.
+   - Codex 로 구현 → Claude `/code-review`.
    - Claude 로 구현 → Codex `/codex:review`.
    - 리뷰 모델은 구현 모델과 **같거나 더 높은** 등급을 쓴다. 같은 모델은 같은 맹점을 공유한다.
    - PR 본문(`.github/pull_request_template.md`)에 `REVIEW.md` 기준 위험 등급, 실행한 명령과 결과, 구현·리뷰 모델을 적는다.

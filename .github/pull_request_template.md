@@ -50,7 +50,7 @@ docker info
 
 ## 리뷰
 
-- 구현 모델: <!-- 예: Codex (gpt-5.x) / Claude Opus 5.5 -->
+- 구현 모델: <!-- 예: Codex (gpt-5.x) / Claude Opus 5.5. 브랜치 이름이 아니라 커밋의 Co-Authored-By 로 판단하고 근거를 쓴다 (CLAUDE.md 완료 전 검증 5) -->
 - 리뷰 모델과 명령: <!-- Codex 구현 → Claude `/code-review`, Claude 구현 → `/codex:review`. 구현 모델과 같거나 더 높은 모델 -->
 - 리뷰 지적과 처리: <!-- REVIEW.md 규칙 ID(R-xx)로. 반영 커밋 / 반영하지 않은 이유 -->
 
