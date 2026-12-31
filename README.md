@@ -8,9 +8,9 @@
 실제 예매 시스템을 우회하거나 자동화하는 도구가 아닙니다. 기능 수를 빠르게 늘리기보다,
 동시성 문제를 재현하고 불변식과 테스트로 설계의 근거를 남기는 데 초점을 둡니다.
 
-> 현재 구현 범위는 좌석 도메인, Spring JDBC 저장소, Flyway 스키마와
-> Testcontainers 기반 MySQL 검증까지입니다. 실행 애플리케이션은 골격만 있으며,
-> REST API, 사용자 웹, Redis 대기열, Kafka, PG 연동과 운영 모니터링은 구현하지 않았습니다.
+> 현재 구현 범위는 좌석 도메인, Spring JDBC 저장소, Flyway 스키마, Testcontainers 기반 MySQL 검증과
+> `reservation-service` 의 좌석 선점 API `POST /api/reservations/holds`(인증·입장 토큰 검증·멱등키) 하나입니다.
+> 해제·결제·조회 API, 토큰 발급, 사용자 웹, Redis 대기열, Kafka, PG 연동과 운영 모니터링은 구현하지 않았습니다.
 
 ## Why RailGate?
 
@@ -43,7 +43,7 @@ RailGate는 이 가운데 좌석 정합성 문제부터 범위를 좁혀, 단순
 
 | 영역 | 현재 상태 | 남은 구현 |
 |---|---|---|
-| 사용자별 선점 상한(I-12) | `user_hold_quota` migration(V6)과 조건부 `UPDATE` 저장소, 읽기 전용 drift 탐지 SQL, **선점 유스케이스**([TASK-002H-A](docs/experiments/TASK-002H-A-hold-application-service.md))와 **자발적 해제 유스케이스**([TASK-002H-B](docs/experiments/TASK-002H-B-release-application-service.md))·**단일 좌석 확정 유스케이스**([TASK-002H-C](docs/experiments/TASK-002H-C-confirmation-application-service.md))·**만료 배치 서비스**([TASK-002H-D](docs/experiments/TASK-002H-D-expiry-application-service.md))의 같은 트랜잭션 연동 | 스케줄러 배선, backfill 수행, REST API, 감사 로그·메트릭 — **네 경로가 서비스 수준에서 연결됐지만 부르는 주체가 없어 운영 활성화 전** |
+| 사용자별 선점 상한(I-12) | `user_hold_quota` migration(V6)과 조건부 `UPDATE` 저장소, 읽기 전용 drift 탐지 SQL, **선점 유스케이스**([TASK-002H-A](docs/experiments/TASK-002H-A-hold-application-service.md))와 **자발적 해제 유스케이스**([TASK-002H-B](docs/experiments/TASK-002H-B-release-application-service.md))·**단일 좌석 확정 유스케이스**([TASK-002H-C](docs/experiments/TASK-002H-C-confirmation-application-service.md))·**만료 배치 서비스**([TASK-002H-D](docs/experiments/TASK-002H-D-expiry-application-service.md))의 같은 트랜잭션 연동 | backfill 수행, 스케줄러 운영 활성화, 선점 외 REST API, 감사 로그·메트릭 — **선점만 HTTP 로 열렸고 나머지 세 경로는 부르는 주체가 없어 운영 활성화 전** |
 | 만료 배치 | 사용자 그룹별 실패 격리·재시도·다중 스위퍼·drift 탐지 계약([TASK-002G-F](docs/experiments/TASK-002G-F-expiry-sweeper-operating-contract.md))을 운영 서비스로 구현하고 quota 감소를 연동. 실패 후보를 지나는 키셋 커서 탐색([TASK-002H-D](docs/experiments/TASK-002H-D-expiry-application-service.md))과 **기본 비활성 스케줄러 배선**([TASK-002H-E](docs/experiments/TASK-002H-E-expiry-scheduler.md)) | **운영 활성화**(backfill·drift 점검 선행), 잡 락 도입 판단(측정 후), 손상·실패 그룹 알림 |
 | 애플리케이션 서비스·API | 좌석 선점·자발적 해제·단일 좌석 결제 시작([TASK-002H-F](docs/experiments/TASK-002H-F-start-payment-service.md))·단일 좌석 확정 유스케이스와 만료 배치 서비스, 도메인 포트 7종, JDBC 저장소 배선 완료 | 다좌석 결제 시작·확정, 결제 승인 검증(I-15), **선점 외** REST API(해제·결제·조회), 멱등키 리스·보존 수치([ADR-009](docs/adr/ADR-009-idempotency-key.md) C4 미결정 — 저장소 V7·`JdbcIdempotencyKeyRepository`([TASK-002I-B](docs/experiments/TASK-002I-B-idempotency-store.md))·조정자 `IdempotentHoldService`([TASK-002I-C](docs/experiments/TASK-002I-C-idempotent-hold-service.md))는 있음). 선점 HTTP·인증 계약은 [HOLD_HTTP_CONTRACT.md](docs/HOLD_HTTP_CONTRACT.md)·[ADR-015](docs/adr/ADR-015-login-and-admission-tokens.md), 운영 선점 API `POST /api/reservations/holds`(인증·입장·회차 대조·멱등키·D4)는 [TASK-002J-D](docs/experiments/TASK-002J-D-hold-http.md) — 다른 좌석 API·토큰 발급 없음), 감사 로그·메트릭 |
 | 대기열 | `queue-service`·`queue-domain` 골격. `queue-token` 에 **입장 토큰 검증기**와 reservation-service 의 선점 경로 입장 필터([TASK-002J-C](docs/experiments/TASK-002J-C-admission-token-validation.md)) | Redis 대기열, 입장 토큰 발급, blocklist, SSE |
@@ -57,8 +57,8 @@ RailGate는 이 가운데 좌석 정합성 문제부터 범위를 좁혀, 단순
 실제 회수 수만큼의 감소를 각각 묶습니다. 단일 좌석 결제 시작 서비스는 `HELD → PAYING` 조건부
 `UPDATE` 하나만 실행하며, 두 상태가 모두 활성 점유라 quota 를 바꾸지 않습니다. **네 경로가 서비스 수준에서 연결됐지만 운영 활성화가
 완료된 것은 아닙니다** — 만료 배치 스케줄러는 배선됐지만 **기본 비활성**이고([TASK-002H-E](docs/experiments/TASK-002H-E-expiry-scheduler.md)),
-기존 데이터 backfill 을 수행하지 않았으며, REST API 가 없어 실제 요청은 어느 서비스도
-통과하지 않습니다. 스케줄러를 켜기 전에 backfill 과 drift 점검(V-7a·b·c)을 마쳐야 합니다.
+기존 데이터 backfill 을 수행하지 않았습니다. HTTP 로 열린 경로는 선점 API 하나뿐이라 해제·확정 서비스를
+부르는 요청 경로가 없고, 입장 토큰 발급기도 없어 선점 API 에도 실제 사용자 요청은 아직 들어올 수 없습니다. 스케줄러를 켜기 전에 backfill 과 drift 점검(V-7a·b·c)을 마쳐야 합니다.
 
 만료 배치의 **진행 보장은 호출 계약 위에서만 성립합니다.** 예산이 소진되면 반환된
 `nextCursor` 를 다음 요청에 전달해 같은 순회를 이어가고, 순회가 완료되면 다음 순회를
@@ -69,7 +69,8 @@ RailGate는 이 가운데 좌석 정합성 문제부터 범위를 좁혀, 단순
 운행편의 회차 소속도 도메인과 저장소의 정상 경로에서는 재배정을 차단하지만
 DB 직접 SQL 수준의 변경은 막지 못합니다.
 
-현재는 테스트가 주된 실행 진입점이며, 외부에서 호출할 수 있는 예매 API는 아직 없습니다.
+외부에서 호출할 수 있는 예매 API는 좌석 선점 `POST /api/reservations/holds` 하나뿐입니다
+([선점 HTTP 계약](docs/HOLD_HTTP_CONTRACT.md)). 토큰 발급기가 없어 현재도 테스트가 주된 실행 진입점입니다.
 상세 요구사항과 불변식의 현재 정의는 [`docs`](docs)에서 확인할 수 있습니다.
 
 ## Architecture
@@ -80,7 +81,7 @@ Gradle 멀티 모듈 구조입니다.
 ```mermaid
 flowchart LR
     QS["queue-service<br/>WebFlux application skeleton"]
-    RS["reservation-service<br/>Spring MVC application skeleton"]
+    RS["reservation-service<br/>Spring MVC hold API"]
     QD["queue-domain<br/>module skeleton"]
     QT["queue-token<br/>admission verifier"]
     RD["reservation-domain<br/>seat state machine"]
@@ -92,6 +93,7 @@ flowchart LR
     QS --> QT
     RS --> RD
     RS --> QT
+    RS --> RI
     RI --> RD
     RI --> DB
     TC --> RI
@@ -136,8 +138,8 @@ JDBC 저장소 구현은 통과하는지 비교합니다. 그래서 테스트가
 - **불변식 우선 설계**: 기능 목록보다 I-8~I-14 같은 불변식을 먼저 정의하고, 구현과
   테스트가 어떤 불변식을 지키는지 추적합니다.
 
-현재 DDD 적용은 좌석 도메인과 모듈 경계에 집중되어 있습니다. 애플리케이션 서비스와
-포트 인터페이스는 아직 추출되지 않았으며, REST API 배선 단계에서 완성할 예정입니다.
+현재 DDD 적용은 좌석 도메인과 모듈 경계에 집중되어 있습니다. 애플리케이션 서비스는 도메인 포트에만
+의존하고 JDBC 구현은 구성 클래스에서 주입하며, 선점 외 유스케이스는 HTTP 배선 전입니다.
 
 ### OOP: 상태를 가진 객체에 행위를 맡기고 잘못된 상태를 차단
 
@@ -239,12 +241,12 @@ Testcontainers로 MySQL 8.4를 실행하며, `CountDownLatch`와 `CyclicBarrier`
 | 기술 | 실제 버전·설정 | 현재 사용 범위 |
 |---|---|---|
 | Java | 21 | Gradle toolchain, 도메인 모델과 가상 스레드 기반 경합 테스트 |
-| Spring Boot | **4.1.0** | BOM과 MVC/WebFlux 애플리케이션 골격. 비즈니스 API는 미배선 |
+| Spring Boot | **4.1.0** | BOM과 MVC/WebFlux 애플리케이션. MVC 에 선점 API·Security(OAuth2 Resource Server) 배선, WebFlux 는 골격 |
 | Spring JDBC | 7.0.8 | 조건부 SQL, `affected_rows`, 트랜잭션·savepoint 제어 |
 | Gradle | 9.6.1, Kotlin DSL | Wrapper와 멀티 모듈·아키텍처 규칙 관리 |
 | MySQL | 8.4, InnoDB | Testcontainers 통합 테스트의 DB 엔진 |
 | MySQL Connector/J | 9.7.0 | `reservation-infra`의 MySQL 연결 드라이버 |
-| Flyway | 12.4.0 | V1~V5 스키마·인덱스 migration |
+| Flyway | 12.4.0 | V1~V7 스키마·인덱스 migration |
 | JUnit Jupiter / AssertJ | 6.0.3 / 3.27.7 | 도메인 단위 테스트와 동시성 결과 검증 |
 | Testcontainers | 2.0.5 | MySQL 컨테이너 수명주기와 통합 테스트 |
 | GitHub Actions | `./gradlew check` | pull request와 `main` push 검증 |
@@ -278,7 +280,7 @@ RailGate는 “부하 테스트에서 우연히 오류가 없었다”를 정합
 rail-gate/
 ├── apps/
 │   ├── queue-service/          # 대기열 애플리케이션 골격
-│   └── reservation-service/    # 예매 애플리케이션 골격
+│   └── reservation-service/    # 예매 애플리케이션 (선점 API)
 ├── modules/
 │   ├── common/                 # 최소 공용 타입
 │   ├── queue-domain/           # 대기열 도메인 예정
@@ -306,15 +308,15 @@ rail-gate/
 ```
 
 이 명령은 단위·통합 테스트와 모듈 의존 방향, 도메인 순수성 규칙을 함께 검증합니다.
-Testcontainers 통합 테스트 때문에 Docker가 필요합니다. 아직 서비스 간 유스케이스 배선과
-외부 API가 완성되지 않아, 현재는 전체 애플리케이션 실행보다 테스트가 주된 실행 진입점입니다.
+Testcontainers 통합 테스트 때문에 Docker가 필요합니다. 외부 API는 선점 하나뿐이고 토큰 발급기가 없어,
+현재는 전체 애플리케이션 실행보다 테스트가 주된 실행 진입점입니다.
 
 ## Roadmap
 
 아래 항목은 목표 범위이며 현재 구현 완료 항목에 포함하지 않습니다.
 
 1. 기존 데이터 backfill 수행과 만료 배치 스케줄러 운영 활성화 — 네 경로의 서비스 연동과 스케줄러 배선은 완료
-2. REST API와 인증(선점 멱등성의 HTTP 요청 경로 포함), 결제 승인 검증(I-15) — 단일 좌석 결제 시작 서비스, 선점 멱등성 계약·실험, 선점용 멱등키 운영 저장소, 서비스 수준 멱등 선점 조정자는 완료
+2. 선점 외 REST API(해제·결제·조회)와 토큰 발급, 결제 승인 검증(I-15) — 선점 HTTP API(인증·입장 토큰 검증·멱등키), 단일 좌석 결제 시작 서비스, 선점용 멱등키 운영 저장소와 멱등 선점 조정자는 완료
 3. Redis Lua 기반 대기열과 서명된 입장 토큰, SSE 구성
 4. React 사용자 웹과 Playwright 예매 E2E 구현
 5. Mock PG로 결제 실패 복구를 검증한 뒤 실제 PG sandbox 연동
